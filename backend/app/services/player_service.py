@@ -6,6 +6,7 @@ committing, so another service can include a player write in a larger
 transaction. See the convention at the top of ``match_service``.
 """
 
+import re
 import uuid
 from typing import Any
 
@@ -13,8 +14,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.errors import BusinessRuleError, ConflictError, NotFoundError
+from app.core.errors import AppError, BusinessRuleError, ConflictError, NotFoundError
+from app.db.types import utcnow
 from app.models.player import Player
+from app.models.player_avatar import PlayerAvatar
 from app.schemas.players import PlayerListItem, PlayerListResponse, PlayerProfile
 from app.services.audit import write_audit
 from app.services.elo import STARTING_RATING
@@ -26,6 +29,9 @@ from app.services.transactions import transaction
 _UNSET: Any = object()
 _MAX_NAME = 50
 _MAX_AVATAR = 2048
+MAX_AVATAR_BYTES = 262144
+_AVATAR_TYPES = ("image/jpeg", "image/png", "image/webp")
+_UPLOAD_PATH = re.compile(r"^/api/v1/players/([0-9a-fA-F-]{36})/avatar\?v=[0-9]+$")
 
 
 def create_player(
@@ -57,7 +63,7 @@ def _create_player(
     """Insert a player and flush. Does not commit or roll back."""
     actor_id = _require_actor(actor)
     name = _clean_name(display_name)
-    avatar = _clean_avatar(avatar_url)
+    avatar = _clean_avatar(avatar_url, None)
     _ensure_name_available(db, name)
     player = Player(
         display_name=name,
@@ -127,7 +133,10 @@ def _update_player(
         _ensure_name_available(db, name, exclude_id=player.id)
         player.display_name = name
     if avatar_url is not _UNSET:
-        player.avatar_url = _clean_avatar(avatar_url)
+        new_avatar = _clean_avatar(avatar_url, player.id)
+        player.avatar_url = new_avatar
+        if not _is_own_upload_path(new_avatar, player.id):
+            _delete_avatar_row(db, player.id)
     if is_active is not _UNSET:
         if not isinstance(is_active, bool):
             raise BusinessRuleError("is_active must be true or false")
@@ -271,7 +280,8 @@ def _clean_name(display_name: str) -> str:
     return name
 
 
-def _clean_avatar(avatar_url: str | None) -> str | None:
+def _clean_avatar(avatar_url: str | None, player_id: uuid.UUID | None) -> str | None:
+    """Accept null/empty, an http(s) URL, or the player's own upload path."""
     if avatar_url is None:
         return None
     if not isinstance(avatar_url, str):
@@ -281,7 +291,145 @@ def _clean_avatar(avatar_url: str | None) -> str | None:
         return None
     if len(cleaned) > _MAX_AVATAR:
         raise BusinessRuleError("Avatar URL is too long")
-    return cleaned
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://")):
+        return cleaned
+    if _is_own_upload_path(cleaned, player_id):
+        return cleaned
+    raise BusinessRuleError("Avatar URL must start with http:// or https://")
+
+
+def _is_own_upload_path(avatar_url: str | None, player_id: uuid.UUID | None) -> bool:
+    if avatar_url is None or player_id is None:
+        return False
+    match = _UPLOAD_PATH.match(avatar_url)
+    return match is not None and match.group(1).lower() == str(player_id)
+
+
+def _delete_avatar_row(db: Session, player_id: uuid.UUID) -> bool:
+    row = db.get(PlayerAvatar, player_id)
+    if row is None:
+        return False
+    db.delete(row)
+    db.flush()
+    return True
+
+
+def _detect_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[0:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def check_avatar_declared_length(content_length: str | None) -> None:
+    """Reject an oversized upload from its Content-Length header before reading it."""
+    if content_length is None:
+        return
+    try:
+        declared = int(content_length)
+    except ValueError:
+        return
+    if declared > MAX_AVATAR_BYTES:
+        raise _too_large()
+
+
+def _too_large() -> AppError:
+    return AppError(
+        413,
+        "payload_too_large",
+        f"Avatar must be at most {MAX_AVATAR_BYTES} bytes",
+    )
+
+
+def set_player_avatar(
+    db: Session,
+    player_id: uuid.UUID,
+    *,
+    content_type: str | None,
+    data: bytes,
+    actor: str,
+) -> Player:
+    """Store or replace the player's uploaded avatar and point avatar_url at it."""
+    actor_id = _require_actor(actor)
+    declared = (content_type or "").split(";", 1)[0].strip().lower()
+    if declared not in _AVATAR_TYPES:
+        raise AppError(
+            415,
+            "unsupported_media_type",
+            "Content-Type must be image/jpeg, image/png or image/webp",
+        )
+    if len(data) > MAX_AVATAR_BYTES:
+        raise _too_large()
+    if not data:
+        raise BusinessRuleError("Avatar body is empty")
+    if _detect_image_type(data) != declared:
+        raise BusinessRuleError("Image content does not match the declared Content-Type")
+    with transaction(db):
+        player = _get_player(db, player_id)
+        before = _snapshot(player)
+        now = utcnow()
+        row = db.get(PlayerAvatar, player.id)
+        if row is None:
+            db.add(
+                PlayerAvatar(player_id=player.id, content_type=declared, data=data, updated_at=now)
+            )
+        else:
+            row.content_type = declared
+            row.data = data
+            row.updated_at = now
+        player.avatar_url = f"/api/v1/players/{player.id}/avatar?v={int(now.timestamp())}"
+        db.flush()
+        write_audit(
+            db,
+            actor_id=actor_id,
+            action="player.avatar_upload",
+            entity_type="player",
+            entity_id=player.id,
+            before_data=before,
+            after_data={
+                **_snapshot(player),
+                "content_type": declared,
+                "size": len(data),
+            },
+        )
+        db.flush()
+    db.refresh(player)
+    return player
+
+
+def remove_player_avatar(db: Session, player_id: uuid.UUID, *, actor: str) -> Player:
+    """Delete the stored avatar (if any) and clear avatar_url. Idempotent."""
+    actor_id = _require_actor(actor)
+    with transaction(db):
+        player = _get_player(db, player_id)
+        before = _snapshot(player)
+        _delete_avatar_row(db, player.id)
+        player.avatar_url = None
+        db.flush()
+        write_audit(
+            db,
+            actor_id=actor_id,
+            action="player.avatar_remove",
+            entity_type="player",
+            entity_id=player.id,
+            before_data=before,
+            after_data=_snapshot(player),
+        )
+        db.flush()
+    db.refresh(player)
+    return player
+
+
+def get_player_avatar(db: Session, player_id: uuid.UUID) -> tuple[str, bytes]:
+    """Stored (content_type, bytes) or NotFoundError."""
+    row = db.get(PlayerAvatar, player_id)
+    if row is None:
+        raise NotFoundError("Avatar not found")
+    return row.content_type, row.data
 
 
 def _require_actor(actor: str) -> str:
