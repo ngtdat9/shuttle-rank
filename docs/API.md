@@ -210,6 +210,9 @@ PlayerProfile extends PlayerSummary {
 }
 ```
 
+### `GET /players/{id}/avatar`
+Public. Returns the raw bytes of the player's uploaded avatar with the stored `Content-Type` (`image/jpeg`, `image/png` or `image/webp`) and the headers `X-Content-Type-Options: nosniff`, `Cache-Control: public, max-age=31536000, immutable` and `Content-Security-Policy: default-src 'none'`. The `?v=<unix seconds>` query is accepted and ignored (it busts caches when the avatar changes). Returns `404` (standard error envelope) if the player is unknown or has no uploaded avatar. A relative `avatar_url` such as `/api/v1/players/{id}/avatar?v=1765500000` points here.
+
 ### `GET /players/{id}/matches`
 - **Query:** `page`, `page_size`, `status` (default `completed`; `all` returns every non-deleted match).
 - **Response:** `Paginated<PlayerMatch>`, ordered by `match_date` desc.
@@ -293,7 +296,7 @@ Every write records an audit log entry: actor, action, entity, and before/after 
 - `GET /admin/audit-logs`: `page`, `page_size`, `entity_type`, `action`. Returns `Paginated<{ id, actor_id, action, entity_type, entity_id, before_data, after_data, created_at }>`, newest first.
 
 Audit `action` values:
-- Players: `player.create`, `player.update`, `player.deactivate`
+- Players: `player.create`, `player.update`, `player.deactivate`, `player.avatar_upload`, `player.avatar_remove`
 - Matches: `match.create`, `match.update`, `match.correct`, `match.cancel`, `match.delete`
 - Tournaments: `tournament.create`, `tournament.update`, `tournament.participants_add`, `tournament.participant_remove`, `tournament.bracket_generate`, `tournament.match_record`
 - Achievements: `achievement.create`, `achievement.update`, `achievement.award`, `achievement.revoke`
@@ -307,6 +310,17 @@ Audit `action` values:
 - **`PATCH /admin/players/{id}`** with body `{ display_name?; avatar_url?; is_active? }`.
   - Returns a `PlayerProfile`.
   - Reactivating a player is allowed.
+  - `avatar_url` (also on `POST`) must be null or empty (stored as null), an `http://` or `https://` URL (max 2048 characters), or, on `PATCH` only, exactly the player's own upload path `/api/v1/players/{id}/avatar?v=<digits>`. Anything else (for example `javascript:...`) returns `422`.
+  - If `avatar_url` is changed to anything other than the player's own upload path (null or an external URL), the stored uploaded image is deleted in the same transaction.
+- **`PUT /admin/players/{id}/avatar`** uploads an avatar. The body is the raw image bytes, not multipart. Send `Content-Type: image/jpeg`, `image/png` or `image/webp`.
+  - Maximum size is 262144 bytes (256 KB). The browser should crop and resize to 256x256 first.
+  - Returns `200` with a `PlayerProfile` whose `avatar_url` is `/api/v1/players/{id}/avatar?v=<unix seconds of the upload>`.
+  - Returns `413` (code `payload_too_large`) if `Content-Length` or the actual body exceeds the maximum. The header is checked before the body is read.
+  - Returns `415` (code `unsupported_media_type`) if `Content-Type` is not one of the three allowed types.
+  - Returns `422` if the body is empty or the leading bytes do not match the declared type (JPEG `FF D8 FF`, PNG `89 50 4E 47 0D 0A 1A 0A`, WebP `RIFF....WEBP`).
+  - Returns `404` if the player is unknown. Inactive players may have avatars. Replaces any existing avatar.
+  - Writes audit action `player.avatar_upload` with the content type and size (never the bytes).
+- **`DELETE /admin/players/{id}/avatar`** removes the stored image, sets `avatar_url` to null and returns a `PlayerProfile`. Returns `404` for an unknown player; it succeeds when there is no avatar. Writes audit action `player.avatar_remove`.
 - **`DELETE /admin/players/{id}`** deactivates the player (`is_active=false`) and returns a `PlayerProfile`. It never hard-deletes.
 
 ### Matches
