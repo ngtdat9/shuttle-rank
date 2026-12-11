@@ -91,6 +91,8 @@ Verified working: dashboard data, leaderboard (form ordering, shared ranks, delt
 | ID | Task | Agent | Depends on | Status | Acceptance criteria | Test results |
 |---|---|---|---|---|---|---|
 | P8-01 | Liquid glass restyle of all public pages from the approved mockup | fe | — | COMPLETED | Court photo background with scrim; glass nav, cards, tables, chart panels; phone bottom tab bar; admin unchanged; contrast at least 4.5:1; `backdrop-filter` fallback; no API or data changes; lint, tsc and build pass | Merged `task/P8-01-liquid-glass`. Lint, tsc and build pass. QA was a visual check by the orchestrator, since there is no logic change: every public page at 1440, plus the dashboard and the More menu at 390. Admin login is unchanged, with no sideways scroll at 390. Review fix: the wordmark now shows on phones |
+| P8-02 | Avatar upload backend: `player_avatars` table and migration; `PUT` and `DELETE /admin/players/{id}/avatar`; public `GET /players/{id}/avatar`; `avatar_url` validation; audit; tests; API.md and DATABASE.md updated (D-025) | be | — | IN_PROGRESS | Contract per D-025; 401/403 without admin; 413/422 on bad uploads; Postgres-safe migration; pytest and ruff pass | Branch `task/P8-02-avatar-backend` |
+| P8-03 | Avatar upload UI: Upload photo and Remove photo in the admin player form, browser crop to 256×256, `PlayerAvatar` resolves relative URLs (D-025) | fe | contract (D-025) | IN_PROGRESS | Works against the P8-02 API; confirmation before Remove; lint, tsc and build pass | Branch `task/P8-03-avatar-ui` |
 
 ---
 

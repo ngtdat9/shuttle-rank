@@ -213,3 +213,18 @@ The following decisions were made autonomously by the orchestrator during the un
   - Visual only: no API, data or business-rule changes, and no new dependencies.
 - Reference: the design canvas "Shuttle Rank Liquid Glass" (claude.ai artifact DFDDnfrpYrrcskLn347yKw).
 - Consequences: There is a fallback for browsers without `backdrop-filter` (more opaque panels). Text contrast has to stay at 4.5:1 or better over the photo.
+
+## D-025: Player avatar upload stored in the database
+- Status: accepted (the owner asked for an upload button on 2026-12-12)
+- Date: 2026-12-12
+- Context: Setting an avatar meant pasting an image URL. Many hosts (Facebook, Zalo) expire their links.
+- Decision:
+  - New table `player_avatars`: `player_id` is the primary key and a foreign key to players (cascade), plus `content_type`, `data` (bytes) and `updated_at` in UTC.
+  - `PUT /admin/players/{id}/avatar` takes the raw image bytes (JPEG, PNG or WebP, at most 256 KB, checked by magic bytes). It sets `players.avatar_url` to the relative path `/api/v1/players/{id}/avatar?v=<unix-ts>` and writes an audit entry.
+  - `DELETE /admin/players/{id}/avatar` removes the image, clears `avatar_url` and writes an audit entry.
+  - `GET /players/{id}/avatar` is public. It serves the bytes with their stored type, `nosniff`, and immutable caching (the `?v=` query busts the cache).
+  - The browser crops and resizes to 256×256 before uploading. The frontend resolves a relative `avatar_url` against the API origin.
+  - `avatar_url` set by PATCH must now be `http(s)://…` or the player's own upload path. Setting it to anything else removes a stored upload.
+  - No new dependencies: the endpoint reads the raw body, not multipart, and there is no image library on the server.
+- Why not Supabase Storage: it would need the service-role key on Render. The database already exists, and the photos are tiny.
+- Consequences: one new Alembic migration. Avatars count toward the database size (about 10 players at no more than 256 KB each).
