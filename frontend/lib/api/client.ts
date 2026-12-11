@@ -45,8 +45,10 @@ export function isApiError(error: unknown): error is ApiError {
 type SearchParams = Record<string, string | number | boolean | null | undefined>;
 
 export type ApiFetchOptions = {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
+  /** Raw binary body (sent as-is with its own Content-Type, not JSON). */
+  blob?: Blob;
   token?: string;
   searchParams?: SearchParams;
   signal?: AbortSignal;
@@ -71,7 +73,9 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   const url = buildUrl(path, options.searchParams);
   const headers = new Headers({ Accept: "application/json" });
 
-  if (options.body !== undefined) {
+  if (options.blob) {
+    headers.set("Content-Type", options.blob.type);
+  } else if (options.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
   if (options.token) {
@@ -85,7 +89,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
       cache: "no-store",
       signal: options.signal,
       headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      body: options.blob ?? (options.body !== undefined ? JSON.stringify(options.body) : undefined),
     });
   } catch {
     throw new ApiError(0, "network_error", "Couldn't reach Shuttle Rank. Try again.", null);

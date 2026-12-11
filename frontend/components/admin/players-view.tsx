@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 
 import { notifyFailure, notifySuccess } from "@/components/admin/feedback";
@@ -35,8 +35,12 @@ import {
   createAdminPlayer,
   deactivateAdminPlayer,
   getAdminPlayers,
+  removePlayerAvatar,
   updateAdminPlayer,
+  uploadPlayerAvatar,
 } from "@/lib/api/admin";
+import { AvatarImageError, prepareAvatar } from "@/lib/avatar-image";
+import { isUploadedAvatarPath } from "@/lib/avatar-url";
 import { formatRating, formatRecord } from "@/lib/format";
 import type { PlayerListItem } from "@/types/api";
 
@@ -214,6 +218,14 @@ export function PlayersView() {
           title="Edit player"
           description="Elo, highest, and W–L come from the server."
           player={editing}
+          onPhotoChange={(updated) => {
+            setEditing((current) =>
+              current && current.id === updated.id
+                ? { ...current, avatar_url: updated.avatar_url }
+                : current,
+            );
+            players.reload();
+          }}
           onOpenChange={(open) => {
             if (!open) setEditing(null);
           }}
@@ -316,6 +328,7 @@ function PlayerFormDialog({
   title,
   description,
   player,
+  onPhotoChange,
   onOpenChange,
   onSubmit,
 }: {
@@ -323,6 +336,7 @@ function PlayerFormDialog({
   title: string;
   description: string;
   player?: PlayerListItem;
+  onPhotoChange?: (updated: { id: string; avatar_url: string | null }) => void;
   onOpenChange: (open: boolean) => void;
   onSubmit: (body: {
     display_name: string;
@@ -331,7 +345,19 @@ function PlayerFormDialog({
   }) => Promise<void>;
 }) {
   const [name, setName] = useState(player?.display_name ?? "");
-  const [avatar, setAvatar] = useState(player?.avatar_url ?? "");
+  const mutate = useAdminMutation();
+  const fileInput = useRef<HTMLInputElement>(null);
+  // Current stored avatar (kept in sync after upload/remove).
+  const [currentAvatar, setCurrentAvatar] = useState<string | null>(
+    player?.avatar_url ?? null,
+  );
+  // The link field never shows the relative upload path.
+  const [avatar, setAvatar] = useState(
+    isUploadedAvatarPath(player?.avatar_url) ? "" : (player?.avatar_url ?? ""),
+  );
+  const [photoBusy, setPhotoBusy] = useState<"upload" | "remove" | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [removeOpen, setRemoveOpen] = useState(false);
   const [active, setActive] = useState(player?.is_active ?? true);
   const [nameError, setNameError] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
@@ -348,9 +374,16 @@ function PlayerFormDialog({
     setNameError(null);
     setAvatarError(null);
     setFormError(null);
+    const link = avatar.trim();
+    if (link && !/^https?:\/\//i.test(link)) {
+      setAvatarError("Enter a link starting with http:// or https://.");
+      return;
+    }
+    // Keep an uploaded photo unless the admin typed a new link.
+    const keepUpload = isUploadedAvatarPath(currentAvatar) && !link;
     const body = {
       display_name: displayName,
-      avatar_url: avatar.trim() ? avatar.trim() : null,
+      ...(keepUpload ? {} : { avatar_url: link ? link : null }),
       ...(player ? { is_active: active } : {}),
     };
     setPending(true);
@@ -368,6 +401,53 @@ function PlayerFormDialog({
       setFormError(onName || avatarMessage ? null : message);
     } finally {
       setPending(false);
+    }
+  }
+
+  async function onFileChosen(file: File | undefined) {
+    if (!player || !file) return;
+    setPhotoError(null);
+    setPhotoBusy("upload");
+    try {
+      const blob = await prepareAvatar(file);
+      const updated = await mutate((token) => uploadPlayerAvatar(token, player.id, blob));
+      setCurrentAvatar(updated.avatar_url);
+      setAvatar("");
+      setAvatarError(null);
+      onPhotoChange?.(updated);
+      notifySuccess("Photo updated.");
+    } catch (error) {
+      if (error instanceof AvatarImageError) {
+        setPhotoError(error.message);
+      } else if (isApiError(error) && error.status === 413) {
+        setPhotoError("That photo is too large. Try a smaller image.");
+      } else if (isApiError(error) && (error.status === 422 || error.status === 415)) {
+        setPhotoError("That file isn't a supported image. Use JPEG, PNG, or WebP.");
+      } else {
+        setPhotoError(notifyFailure(error));
+      }
+    } finally {
+      setPhotoBusy(null);
+      if (fileInput.current) fileInput.current.value = "";
+    }
+  }
+
+  async function removePhoto() {
+    if (!player) return;
+    setPhotoError(null);
+    setPhotoBusy("remove");
+    try {
+      const updated = await mutate((token) => removePlayerAvatar(token, player.id));
+      setCurrentAvatar(updated.avatar_url);
+      setAvatar("");
+      onPhotoChange?.(updated);
+      notifySuccess("Photo removed.");
+      setRemoveOpen(false);
+    } catch (error) {
+      setPhotoError(notifyFailure(error));
+      setRemoveOpen(false);
+    } finally {
+      setPhotoBusy(null);
     }
   }
 
@@ -433,7 +513,55 @@ function PlayerFormDialog({
               required
             />
           </AdminField>
-          <AdminField label="Avatar URL" htmlFor="player-avatar" error={avatarError}>
+          {player ? (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-muted-foreground">Photo</span>
+              <div className="flex flex-wrap items-center gap-3">
+                <PlayerAvatar
+                  name={name.trim() || player.display_name}
+                  imageUrl={currentAvatar}
+                  size="lg"
+                />
+                <input
+                  ref={fileInput}
+                  id="player-photo"
+                  type="file"
+                  accept="image/*"
+                  className="peer sr-only"
+                  disabled={photoBusy !== null}
+                  onChange={(event) => void onFileChosen(event.target.files?.[0])}
+                />
+                <label
+                  htmlFor="player-photo"
+                  className={`inline-flex h-11 cursor-pointer items-center justify-center rounded-full border border-border bg-background px-4 text-sm font-medium hover:bg-muted peer-focus-visible:ring-2 peer-focus-visible:ring-ring md:h-10 ${photoBusy ? "pointer-events-none opacity-50" : ""}`}
+                >
+                  {photoBusy === "upload" ? "Uploading…" : "Upload photo"}
+                </label>
+                {currentAvatar ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className={`${adminOutlineButtonClass} min-h-11`}
+                    disabled={photoBusy !== null}
+                    onClick={() => setRemoveOpen(true)}
+                  >
+                    Remove photo
+                  </Button>
+                ) : null}
+              </div>
+              {photoError ? <AdminLiveError>{photoError}</AdminLiveError> : null}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Save the player first, then upload a photo.
+            </p>
+          )}
+          <AdminField
+            label="Or paste an image link"
+            htmlFor="player-avatar"
+            hint="https:// link to an image"
+            error={avatarError}
+          >
             <Input
               id="player-avatar"
               className={adminInputClass}
@@ -442,7 +570,7 @@ function PlayerFormDialog({
               aria-invalid={avatarError ? true : undefined}
               aria-describedby={describedBy(
                 "player-avatar",
-                false,
+                true,
                 Boolean(avatarError),
               )}
               placeholder="Optional"
@@ -480,6 +608,19 @@ function PlayerFormDialog({
           </AdminDialogActions>
         </form>
       </AdminFormDialog>
+      <ConfirmDialog
+        open={removeOpen}
+        onOpenChange={(next) => {
+          if (photoBusy) return;
+          if (!next) setRemoveOpen(false);
+        }}
+        title="Remove this photo?"
+        description="The player goes back to showing initials."
+        confirmLabel="Remove photo"
+        destructive
+        pending={photoBusy === "remove"}
+        onConfirm={() => void removePhoto()}
+      />
       <ConfirmDialog
         open={confirm === "deactivate"}
         onOpenChange={(next) => {

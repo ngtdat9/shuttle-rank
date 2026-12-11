@@ -1,4 +1,5 @@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { resolveAvatarUrl } from "@/lib/avatar-url";
 import { cn } from "@/lib/utils";
 
 const AVATAR_COLORS = [
@@ -56,7 +57,7 @@ export function PlayerAvatar({
   accent,
   className,
 }: PlayerAvatarProps) {
-  const image = imageUrl?.trim();
+  const image = resolveAvatarUrl(imageUrl);
 
   return (
     <Avatar size={SIZE_MAP[size]} className={cn(className)} aria-label={name}>
