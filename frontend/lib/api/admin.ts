@@ -97,6 +97,21 @@ export function updateAdminPlayer(token: string, id: string, body: UpdatePlayerB
   });
 }
 
+export function uploadPlayerAvatar(token: string, id: string, blob: Blob) {
+  return apiFetch<PlayerProfile>(`/admin/players/${encodeURIComponent(id)}/avatar`, {
+    method: "PUT",
+    token,
+    blob,
+  });
+}
+
+export function removePlayerAvatar(token: string, id: string) {
+  return apiFetch<PlayerProfile>(`/admin/players/${encodeURIComponent(id)}/avatar`, {
+    method: "DELETE",
+    token,
+  });
+}
+
 export function deactivateAdminPlayer(token: string, id: string) {
   return apiFetch<PlayerProfile>(`/admin/players/${encodeURIComponent(id)}`, {
     method: "DELETE",
