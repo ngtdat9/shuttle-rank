@@ -228,3 +228,14 @@ The following decisions were made autonomously by the orchestrator during the un
   - No new dependencies: the endpoint reads the raw body, not multipart, and there is no image library on the server.
 - Why not Supabase Storage: it would need the service-role key on Render. The database already exists, and the photos are tiny.
 - Consequences: one new Alembic migration. Avatars count toward the database size (about 10 players at no more than 256 KB each).
+
+## D-026: Keep the API awake with Supabase pg_cron
+- Status: accepted (the owner asked for a keep-alive ping)
+- Date: 2026-12-15
+- Context: Render's free plan sleeps after about 15 idle minutes. A GitHub Actions schedule (`*/10`) was tried on 2026-12-12, but GitHub ran it only 5 times in 3 days, so the API kept sleeping.
+- Decision: The production Supabase database runs a `pg_cron` job named `keep-api-awake` every 5 minutes. It calls `GET /api/v1/health` through `pg_net`. The GitHub workflow is removed.
+- Consequences:
+  - The job and its two extensions exist only in the production database. They are not in Alembic, so a new Supabase project needs them set up again.
+  - The API runs all month (up to 744 hours), inside Render's 750 free hours only while it is the workspace's only free web service.
+  - To stop it: `select cron.unschedule('keep-api-awake');`
+  - Recent results: `select * from net._http_response order by created desc;`
